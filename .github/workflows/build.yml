@@ -40,6 +40,16 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Sync control version
+        run: |
+          ver="$(awk -F'"' '/define XHSNativeVersion / {sub(/[^0-9.].*/, "", $2); print $2}' XHSNativeConfig.h)"
+          test -n "$ver"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            test "$ver" = "${GITHUB_REF_NAME#v}" || { echo "version mismatch: header $ver vs tag ${GITHUB_REF_NAME#v}"; exit 1; }
+          fi
+          awk -v ver="$ver" '/^Version:/ { $0 = "Version: " ver } { print }' control > control.tmp && mv control.tmp control
+          grep '^Version:' control
+
       - name: Build dylib
         run: |
           xcodebuild -version | tee "$RUNNER_TEMP/xcode-version"
