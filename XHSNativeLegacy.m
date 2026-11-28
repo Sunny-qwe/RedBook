@@ -1241,9 +1241,11 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
     static char kProfileBarStateKey;
     // 小头像每轮都要重新藏（宿主的淡入逻辑会把它放出来），放缓存判断前面。
     [XHSNativeHelper hideProfileTitleAvatarInBar:bar];
+    if (![bar respondsToSelector:NSSelectorFromString(@"homeMenuButton")]) return;
     UIView *menu = [bar homeMenuButton];
     UIView *share = [bar shareButton], *scan = [bar scanButton], *edit = [bar editButton];
-    BOOL enabled = [XHSNativeConfig.shared boolForKey:kXHSNativeGlassProfile] && ![bar usesDuoNavigation] && [XHSNativeHelper isVisible:menu] && menu.superview == bar;
+    BOOL duo = [bar respondsToSelector:NSSelectorFromString(@"usesDuoNavigation")] && [bar usesDuoNavigation];
+    BOOL enabled = [XHSNativeConfig.shared boolForKey:kXHSNativeGlassProfile] && !duo && [XHSNativeHelper isVisible:menu] && menu.superview == bar;
     // 滚动时导航栏会反复布局，但菜单/分享/扫一扫/编辑的位置、显隐和开关状态大多一帧
     // 都不变；上一轮算过且什么都没变，就不再重复写 frame、重算玻璃底板——否则每帧都在
     // 做 KVC、关联对象记账和玻璃重渲染，个人页滚起来就卡。输入变了（转屏、按钮换位、
