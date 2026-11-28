@@ -939,28 +939,39 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
 
 // 列表顶部修正的落下标记（文件级，供重试逻辑共用）
 static char kAppliedHomeTopKey;
-// 待执行的重试是否已挂上、已约了几次（冷启动重试用）
+// 首页顶部边距重试：挂在顶栏上（不是某个列表上——频道切换会换列表），
+// 同一时间只挂一个待执行的重试；从第一次约起 30s 内有效，超时就停。
+// 1.7.1 是按列表记 10 次、约 5s：冷启动加载慢一点就用完，再也不补，
+// 只能等用户第一次滚动才修好。这一版改成按时间算：加载没结束就一直约，
+// 边距一旦落下就不再约；30s 还没落下（加载本身早该超时了）才停。
 static char kHomeTopRetryPendingKey;
-static char kHomeTopRetryCountKey;
+static char kHomeTopRetryDeadlineKey;
 
-// 冷启动时首次加载还没结束，applyHomeTopInset 会因为刷新加载中直接返回；
-// 加载结束之后又不会再有布局触发它，列表会一直卡在错 59pt 的位置，直到用户
-// 第一次滚动才修好。加载中被跳过时约 0.5s 后再试一次，最多 10 次（约 5s，
-// 首次加载一般远不到这么久）；修正一旦落下就不再约；同一时间只挂一个待执行的重试。
-static void scheduleHomeTopInsetRetry(UIScrollView *sv, CGFloat targetTop, CGFloat safeBottom) {
-    if (!sv.window) return;
-    if ([objc_getAssociatedObject(sv, &kHomeTopRetryPendingKey) boolValue]) return;
-    NSInteger attempts = [objc_getAssociatedObject(sv, &kHomeTopRetryCountKey) integerValue];
-    if (attempts >= 10) return;
-    objc_setAssociatedObject(sv, &kHomeTopRetryPendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(sv, &kHomeTopRetryCountKey, @(attempts + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    __weak UIScrollView *weakSV = sv;
+static void scheduleHomeTopInsetRetry(void) {
+    UIView *bar = XHSNativeConfig.shared.homeBar;
+    if (!bar || !bar.window) return;
+    if ([objc_getAssociatedObject(bar, &kHomeTopRetryPendingKey) boolValue]) return;
+    NSDate *deadline = objc_getAssociatedObject(bar, &kHomeTopRetryDeadlineKey);
+    if (!deadline) {
+        deadline = [NSDate dateWithTimeIntervalSinceNow:30.0];
+        objc_setAssociatedObject(bar, &kHomeTopRetryDeadlineKey, deadline, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else if ([deadline timeIntervalSinceNow] <= 0) {
+        return;
+    }
+    objc_setAssociatedObject(bar, &kHomeTopRetryPendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIScrollView *strongSV = weakSV;
-        if (!strongSV || !strongSV.window) return;
-        objc_setAssociatedObject(strongSV, &kHomeTopRetryPendingKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (strongSV.dragging || strongSV.decelerating) return;  // 用户正在滑，这轮交给滚动触发的正常流程
-        applyHomeTopInset(strongSV, targetTop, safeBottom);
+        UIView *retryBar = XHSNativeConfig.shared.homeBar;
+        if (!retryBar || !retryBar.window) return;
+        objc_setAssociatedObject(retryBar, &kHomeTopRetryPendingKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UIScrollView *list = findActiveFeedScrollView(retryBar.superview);
+        if (list && (list.dragging || list.decelerating)) return;  // 用户正在滑，这轮交给滚动触发的正常流程
+        [XHSNativeLegacy extendHomeFeedUnderNaviBar:retryBar];
+        // 重跑一次 extend（它会重新找到当前列表再补边距）；边距落下了就把期限清掉，
+        // 下一次加载重新按 30s 算；没落下的话，extend 里面的检查会接着约（期限内）。
+        UIScrollView *afterList = findActiveFeedScrollView(retryBar.superview);
+        if (!afterList || objc_getAssociatedObject(afterList, &kAppliedHomeTopKey)) {
+            objc_setAssociatedObject(retryBar, &kHomeTopRetryDeadlineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
     });
 }
 
@@ -986,18 +997,29 @@ static BOOL syncPullToRefreshInset(UIScrollView *sv, CGFloat targetTop, CGFloat 
     return loading;
 }
 
-// 下拉刷新是不是正在转（只判断，不改 inset）。和 syncPullToRefreshInset 的判定一致，
-// 但不带 inset.top > targetTop + 10 那个条件：这里宁可多等一轮，也不在刷新中途抢 offset。
+// 下拉刷新是不是正在转（只判断，不改 inset）。只认转圈本身（isAnimating）：
+// 刷新视图的 state 在加载结束后仍可能停在 >= 2 不复位，只看 state 会让回顶
+// 纠偏永远等下去；转圈停了、offset 也稳住了，刷新就算结束——即使之后宿主
+// 再把 offset 推回旧基准，纠偏循环也会再把它纠回来。
 + (BOOL)isFeedListRefreshing:(UIScrollView *)list {
     for (UIView *sub in list.subviews) {
         if (![sub respondsToSelector:@selector(originalTopInset)]) continue;
         if ([sub respondsToSelector:@selector(isAnimating)] && ((BOOL (*)(id, SEL))objc_msgSend)(sub, @selector(isAnimating))) return YES;
-        if ([sub respondsToSelector:@selector(state)]) {
-            NSInteger st = ((NSInteger (*)(id, SEL))objc_msgSend)(sub, @selector(state));
-            if (st >= 2) return YES;
-        }
     }
     return NO;
+}
+
+// 首页列表停稳时第一排卡片应贴着顶栏底边（barBottom），而不是 -adjustedContentInset.top。
+// targetTop = barBottom + channelBarH 预留了频道行的位置，但频道行在顶部是折叠收起的
+// （foldOffset 顶满、alpha 归零），所以内容真正贴顶时 offset = 列表顶边 - barBottom；
+// 1.7.1 用 -adjustedContentInset.top 当目标，正好等于错位时的位置（实测 137~145pt），
+// 回顶纠偏即使跑了也是把列表“纠”回错位。算不出（顶栏或列表不在窗口里）就返回 NAN，调用方不碰 offset。
++ (CGFloat)homeFeedRestTopForList:(UIScrollView *)list {
+    UIView *bar = XHSNativeConfig.shared.homeBar;
+    if (!bar || !bar.window || !list || !list.window) return NAN;
+    CGFloat barBottom = CGRectGetMaxY([bar convertRect:bar.bounds toView:nil]);
+    CGFloat listMinY = CGRectGetMinY([list convertRect:list.bounds toView:nil]);
+    return listMinY - barBottom;
 }
 
 static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBottom) {
@@ -1023,7 +1045,7 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
             // 先同步 XYPullToRefreshView.originalTopInset；刷新加载中绝不改写 contentInset，
             // 避免在 stopAnimating -> resetScrollViewContentInset 收尾瞬间（isAnimating 尚未清零）把 inset.top 写回 targetTop+60 导致永久卡死在 204
             if (syncPullToRefreshInset(sv, targetTop, NULL)) {
-                scheduleHomeTopInsetRetry(sv, targetTop, safeBottom);
+                scheduleHomeTopInsetRetry();
                 return;
             }
             if (fabs(inset.top - targetTop) > 0.5 || insetChanged) {
@@ -1033,7 +1055,10 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                 inset.top = targetTop;
                 sv.contentInset = inset;
                 if (wasAtTop) {
-                    sv.contentOffset = CGPointMake(sv.contentOffset.x, -targetTop);
+                    // 停在 -targetTop 时第一排卡片在 137~145pt，顶栏下留一段白；
+                    // 真正贴顶是 -barBottom（频道行已折叠），见 homeFeedRestTopForList。
+                    CGFloat restTop = [XHSNativeLegacy homeFeedRestTopForList:sv];
+                    if (!isnan(restTop)) sv.contentOffset = CGPointMake(sv.contentOffset.x, restTop);
                 }
             }
             UIEdgeInsets indicator = sv.verticalScrollIndicatorInsets;
@@ -1196,6 +1221,10 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                     }
                     applyHomeTopInset(item, targetTop, safeBottom);
                 }
+                // 这一页的边距还没落下（加载中、或列表还没排好）就约一次重试接着补；
+                // 落下了就不再约。重试约在顶栏上、30s 内有效，见 scheduleHomeTopInsetRetry。
+                UIScrollView *pageFeed = findActiveFeedScrollView(page);
+                if (pageFeed && fabs(pageFeed.contentInset.top - targetTop) > 0.5) scheduleHomeTopInsetRetry();
             }
         }
     }
