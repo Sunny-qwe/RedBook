@@ -7,7 +7,7 @@
 //
 #import <UIKit/UIKit.h>
 
-#define XHSNativeVersion @"1.7(11270234)"
+#define XHSNativeVersion @"1.7.1(11281015)"
 
 @class XYTabbarController;
 
