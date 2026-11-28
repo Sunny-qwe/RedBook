@@ -49,6 +49,7 @@
 + (void)attachHomeBar:(UIScrollView *)list;
 + (void)attachVisibleList;
 + (void)findListIn:(UIView *)root underBar:(UIView *)bar best:(UIScrollView **)best;
++ (void)armHomeFeedTopWatchIfNeeded;  // 点按回顶的 30s 观察窗没挂上时，由 extend 布局补挂
 + (void)stripBarBackground:(XYMHomeNaviBar *)bar;
 + (void)layoutHomeBar:(XYMHomeNaviBar *)bar;
 + (void)customizeChannels:(UIView *)segment;
