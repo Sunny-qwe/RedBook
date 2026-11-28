@@ -14,6 +14,7 @@
 #import <objc/runtime.h>
 #import "XHSNativeConfig.h"
 #import "XHSNativeLegacy.h"
+#import "XHSNativeViewState.h"
 
 #pragma mark - 滚动联动
 
@@ -479,6 +480,40 @@ static NSArray<NSArray *> *glassBars(void) {
     [navigation pushViewController:[[objc_getClass("XHSNativeSettingsPage") alloc] init] animated:YES];
 }
 
+// 重复点首页标签后，把可见的首页列表对准真正的顶（-adjustedContentInset.top）。
+// 等 0.6s 让宿主自己的回顶动画跑完；刷新还在转就等下一轮（刷新结束会自己回顶，
+// 抢改 offset 会打断它），最多等 6 轮（约 3.6s）；用户正在拖也不碰。
+// 只纠这 59pt 的余量：离真正的顶超过 100pt 说明回顶动画还在路上，等下一轮，
+// 6 轮都没到顶就收手，绝不把用户正在看的位置拽走。
++ (void)snapHomeFeedToTopWithAttemptsLeft:(NSInteger)attemptsLeft {
+    if (attemptsLeft <= 0) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *bar = XHSNativeConfig.shared.homeBar;
+        if (!bar || !bar.window) return;
+        UIScrollView *list = nil;
+        [XHSNativeHelper findListIn:bar.superview underBar:bar best:&list];
+        if (!list || list.dragging || list.decelerating || list.tracking) return;
+        if ([XHSNativeLegacy isFeedListRefreshing:list]) {
+            [XHSNativeHelper snapHomeFeedToTopWithAttemptsLeft:attemptsLeft - 1];
+            return;
+        }
+        CGFloat top = -list.adjustedContentInset.top;
+        CGFloat offset = list.contentOffset.y;
+        if (fabs(offset - top) <= 1.0) return;  // 已经在真正的顶，不用再动
+        if (fabs(offset - top) > 100.0) {
+            [XHSNativeHelper snapHomeFeedToTopWithAttemptsLeft:attemptsLeft - 1];
+            return;
+        }
+        [list setContentOffset:CGPointMake(list.contentOffset.x, top) animated:YES];
+        // 对准之后再确认一轮：刷新结束那一下宿主可能晚一步又把它推回旧基准
+        [XHSNativeHelper snapHomeFeedToTopWithAttemptsLeft:attemptsLeft - 1];
+    });
+}
+
++ (void)snapHomeFeedToTopAfterReselect {
+    [self snapHomeFeedToTopWithAttemptsLeft:6];
+}
+
 // 重复点当前标签。小红书的每个标签页都实现了 XYTabbarClicked（首页是回到顶部并刷新），
 // 原来由它的自绘底栏调用，换成系统底栏后要自己转过去
 + (void)reselectPage:(UIViewController *)tabPage {
@@ -486,6 +521,10 @@ static NSArray<NSArray *> *glassBars(void) {
     UIViewController *page = [navigation isKindOfClass:UINavigationController.class] ? navigation.viewControllers.firstObject : navigation;
     SEL clicked = NSSelectorFromString(@"XYTabbarClicked");
     if ([page respondsToSelector:clicked]) ((void (*)(id, SEL))objc_msgSend)(page, clicked);
+    // 低系统才需要：小红书自己的 XYTabbarClicked 按旧的 -contentInset.top 回顶，
+    // 下沉布局后真正的顶是 -adjustedContentInset.top，差 59pt；iOS 26 的 Duo 布局
+    // 是宿主自己的，基准没被插件改过，不用补。
+    if (![self supportsGlass]) [self snapHomeFeedToTopAfterReselect];
 }
 
 #pragma mark - 首页顶栏
@@ -790,11 +829,70 @@ static void extendDown(UIView *parent, UIView *root, CGFloat gap, int depth) {
         page.edgesForExtendedLayout |= UIRectEdgeBottom;
         [navigation.view setNeedsLayout];
     }
+    // 已经按当前尺寸延展过就不用再整棵走一遍：滚动时 viewDidLayoutSubviews 可能反复触发，
+    // 走一遍整棵树还带 layoutIfNeeded，个人页滚起来就卡。延展的结果只跟尺寸和结构有关，
+    // 尺寸或直接子视图数变了（转屏、结构重建）再重走；深层新增的结构是残留口子，见 HANDOFF。
+    static char kExtendedBoundsKey, kExtendedCountKey;
+    UIView *rootView = page.view;
+    NSValue *lastBounds = objc_getAssociatedObject(rootView, &kExtendedBoundsKey);
+    NSNumber *lastCount = objc_getAssociatedObject(rootView, &kExtendedCountKey);
+    if (lastBounds && CGRectEqualToRect([lastBounds CGRectValue], rootView.bounds) &&
+        lastCount && [lastCount unsignedIntegerValue] == rootView.subviews.count) return;
     static BOOL busy;
     if (busy) return;
     busy = YES;
     extendDown(page.view, page.view, 44 + page.view.window.safeAreaInsets.bottom, 0);
     busy = NO;
+    objc_setAssociatedObject(rootView, &kExtendedBoundsKey, [NSValue valueWithCGRect:rootView.bounds], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(rootView, &kExtendedCountKey, @(rootView.subviews.count), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
++ (BOOL)viewLooksLikeTitleAvatar:(UIView *)view {
+    CGFloat w = CGRectGetWidth(view.bounds), h = CGRectGetHeight(view.bounds);
+    if (w < 20 || w > 56 || h < 20 || h > 56 || fabs(w - h) > 2) return NO;
+    NSString *name = NSStringFromClass(view.class);
+    if ([name rangeOfString:@"Avatar" options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    if (![view isKindOfClass:UIImageView.class]) return NO;
+    return view.layer.cornerRadius >= 8 || view.layer.mask != nil;
+}
+
++ (UIView *)findProfileTitleAvatarInView:(UIView *)view known:(NSSet<UIView *> *)known {
+    for (UIView *sub in view.subviews) {
+        if ([known containsObject:sub]) continue;  // 四个已知按钮整棵子树都不碰
+        if ([self viewLooksLikeTitleAvatar:sub]) return sub;
+        UIView *found = [self findProfileTitleAvatarInView:sub known:known];
+        if (found) return found;
+    }
+    return nil;
+}
+
+// 个人页导航栏标题区的小头像：滚动后才该淡入的小圆头像，用户要求彻底去掉，
+// 在顶部和滚上去都不显示。认法：导航栏子树里的小正方形圆角图片 ——
+// UIImageView，或类名含 Avatar 的视图，宽高 20~56pt 且近似正方形，
+// 并且是圆的（cornerRadius >= 8 或有遮罩）或类名就叫 Avatar。
+// 菜单/分享/扫一扫/编辑四个按钮按对象排除，整棵子树都不碰；
+// 头图的大头像不在导航栏里，不会误伤；名字是 UILabel，不动它。
+// 每轮布局都重新藏一次，宿主自己的淡入逻辑也盖不住；找到的那个视图记下来，
+// 下一轮直接藏它，不用再整棵走一遍（布局每帧都来，走一遍就是每帧的开销）。
++ (void)hideProfileTitleAvatarInBar:(UIView *)bar {
+    if (!bar) return;
+    static char kTitleAvatarKey;
+    UIView *cached = objc_getAssociatedObject(bar, &kTitleAvatarKey);
+    if (cached && [cached isDescendantOfView:bar]) {
+        [XHSNativeViewState setValues:@{@"hidden": @YES, @"alpha": @0} on:cached owner:bar];
+        return;
+    }
+    NSMutableSet<UIView *> *known = [NSMutableSet set];
+    for (NSString *name in @[@"homeMenuButton", @"shareButton", @"scanButton", @"editButton"]) {
+        SEL sel = NSSelectorFromString(name);
+        if (![bar respondsToSelector:sel]) continue;
+        UIView *button = ((UIView *(*)(id, SEL))objc_msgSend)(bar, sel);
+        if (button) [known addObject:button];
+    }
+    UIView *found = [self findProfileTitleAvatarInView:bar known:known];
+    if (!found) return;
+    objc_setAssociatedObject(bar, &kTitleAvatarKey, found, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [XHSNativeViewState setValues:@{@"hidden": @YES, @"alpha": @0} on:found owner:bar];
 }
 
 #pragma mark - 图文笔记页
