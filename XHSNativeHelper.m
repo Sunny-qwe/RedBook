@@ -480,38 +480,54 @@ static NSArray<NSArray *> *glassBars(void) {
     [navigation pushViewController:[[objc_getClass("XHSNativeSettingsPage") alloc] init] animated:YES];
 }
 
-// 重复点首页标签后，把可见的首页列表对准真正的顶（-adjustedContentInset.top）。
-// 等 0.6s 让宿主自己的回顶动画跑完；刷新还在转就等下一轮（刷新结束会自己回顶，
-// 抢改 offset 会打断它），最多等 6 轮（约 3.6s）；用户正在拖也不碰。
-// 只纠这 59pt 的余量：离真正的顶超过 100pt 说明回顶动画还在路上，等下一轮，
-// 6 轮都没到顶就收手，绝不把用户正在看的位置拽走。
-+ (void)snapHomeFeedToTopWithAttemptsLeft:(NSInteger)attemptsLeft {
-    if (attemptsLeft <= 0) return;
+// 重复点首页标签后，把可见的首页列表对准真正的顶。
+// 真正的顶是第一排卡片贴着顶栏底边（homeFeedRestTopForList），不是
+// -adjustedContentInset.top：后者等于错位时的位置（实测 137~145pt），
+// 1.7.1 就是按它纠的，所以纠了等于没纠。
+// 每 0.6s 看一轮，最多看到点后 10s：宿主自己的回顶动画还在跑、位置还在动，
+// 就等下一轮；刷新转圈还在转也等下一轮（抢改 offset 会打断它）；
+// 对准之后还要连续两轮都稳在目标上才收手——刷新结束那一下宿主可能晚一步
+// 又把它推回旧基准，推回去就再纠一次。用户正在拖就立刻停，不抢。
++ (void)snapHomeFeedToTopUntil:(NSDate *)deadline lastOffset:(CGFloat)lastOffset settledRounds:(NSInteger)settledRounds {
+    if (!deadline || [deadline timeIntervalSinceNow] <= 0) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if ([deadline timeIntervalSinceNow] <= 0) return;
         UIView *bar = XHSNativeConfig.shared.homeBar;
         if (!bar || !bar.window) return;
         UIScrollView *list = nil;
         [XHSNativeHelper findListIn:bar.superview underBar:bar best:&list];
-        if (!list || list.dragging || list.decelerating || list.tracking) return;
-        if ([XHSNativeLegacy isFeedListRefreshing:list]) {
-            [XHSNativeHelper snapHomeFeedToTopWithAttemptsLeft:attemptsLeft - 1];
+        if (!list) {
+            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:lastOffset settledRounds:0];
             return;
         }
-        CGFloat top = -list.adjustedContentInset.top;
+        if (list.dragging || list.decelerating || list.tracking) return;  // 用户接手了，停
+        if ([XHSNativeLegacy isFeedListRefreshing:list]) {
+            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:lastOffset settledRounds:0];
+            return;
+        }
+        CGFloat top = [XHSNativeLegacy homeFeedRestTopForList:list];
+        if (isnan(top)) {
+            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:lastOffset settledRounds:0];
+            return;
+        }
         CGFloat offset = list.contentOffset.y;
-        if (fabs(offset - top) <= 1.0) return;  // 已经在真正的顶，不用再动
-        if (fabs(offset - top) > 100.0) {
-            [XHSNativeHelper snapHomeFeedToTopWithAttemptsLeft:attemptsLeft - 1];
+        BOOL moved = (lastOffset == CGFLOAT_MAX) || fabs(offset - lastOffset) > 1.0;
+        if (fabs(offset - top) <= 1.0) {
+            if (!moved && settledRounds + 1 >= 2) return;  // 连续两轮稳在目标上，收手
+            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:offset settledRounds:(!moved ? settledRounds + 1 : 0)];
+            return;
+        }
+        if (fabs(offset - top) > 100.0 || moved) {
+            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:offset settledRounds:0];
             return;
         }
         [list setContentOffset:CGPointMake(list.contentOffset.x, top) animated:YES];
-        // 对准之后再确认一轮：刷新结束那一下宿主可能晚一步又把它推回旧基准
-        [XHSNativeHelper snapHomeFeedToTopWithAttemptsLeft:attemptsLeft - 1];
+        [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:top settledRounds:0];
     });
 }
 
 + (void)snapHomeFeedToTopAfterReselect {
-    [self snapHomeFeedToTopWithAttemptsLeft:6];
+    [self snapHomeFeedToTopUntil:[NSDate dateWithTimeIntervalSinceNow:10.0] lastOffset:CGFLOAT_MAX settledRounds:0];
 }
 
 // 重复点当前标签。小红书的每个标签页都实现了 XYTabbarClicked（首页是回到顶部并刷新），
@@ -522,7 +538,8 @@ static NSArray<NSArray *> *glassBars(void) {
     SEL clicked = NSSelectorFromString(@"XYTabbarClicked");
     if ([page respondsToSelector:clicked]) ((void (*)(id, SEL))objc_msgSend)(page, clicked);
     // 低系统才需要：小红书自己的 XYTabbarClicked 按旧的 -contentInset.top 回顶，
-    // 下沉布局后真正的顶是 -adjustedContentInset.top，差 59pt；iOS 26 的 Duo 布局
+    // 下沉布局后真正的顶是第一排卡片贴着顶栏底边（homeFeedRestTopForList），
+    // 比 -contentInset.top 高一个频道行；iOS 26 的 Duo 布局
     // 是宿主自己的，基准没被插件改过，不用补。
     if (![self supportsGlass]) [self snapHomeFeedToTopAfterReselect];
 }
