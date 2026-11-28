@@ -1225,6 +1225,9 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                 // 落下了就不再约。重试约在顶栏上、30s 内有效，见 scheduleHomeTopInsetRetry。
                 UIScrollView *pageFeed = findActiveFeedScrollView(page);
                 if (pageFeed && fabs(pageFeed.contentInset.top - targetTop) > 0.5) scheduleHomeTopInsetRetry();
+                // 1b 的观察窗也可能没挂上（点按时顶栏还没进窗口）：点按 30s 内、
+                // 列表还差一截没贴顶，就把观察窗挂上；点按意图过期了不新建。
+                [XHSNativeHelper armHomeFeedTopWatchIfNeeded];
             }
         }
     }
