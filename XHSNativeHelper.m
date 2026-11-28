@@ -480,6 +480,76 @@ static NSArray<NSArray *> *glassBars(void) {
     [navigation pushViewController:[[objc_getClass("XHSNativeSettingsPage") alloc] init] animated:YES];
 }
 
+// 回顶纠偏的观测日志：写进 Documents/XHSNative-snap.log（Filza 可看，
+// 同时也发一份 NSLog），每轮只记一行——1.7.2 的教训是 snap 死得无声，
+// 下一次诊断不能再靠猜它跑没跑。
+static void snapLog(NSString *format, ...) {
+    @try {
+        va_list args;
+        va_start(args, format);
+        NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+        va_end(args);
+        static NSDateFormatter *fmt;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            fmt = [NSDateFormatter new];
+            fmt.dateFormat = @"HH:mm:ss.SSS";
+        });
+        NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [fmt stringFromDate:[NSDate date]], msg];
+        NSLog(@"[XHSNative snap] %@", msg);
+        NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (!dir) return;
+        NSString *path = [dir stringByAppendingPathComponent:@"XHSNative-snap.log"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if ([[fm attributesOfItemAtPath:path error:nil] fileSize] > 64 * 1024) [fm removeItemAtPath:path error:nil];
+        if (![fm fileExistsAtPath:path]) [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!fh) return;
+        [fh seekToEndOfFile];
+        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    } @catch (NSException *e) {}
+}
+
+// snap 循环 / 观察窗的状态，都挂在顶栏上（频道切换会换列表，顶栏是锚点）。
+static char kSnapActiveKey;        // snap 循环正在跑
+static char kSnapDeadlineKey;      // 当前 snap 循环的截止（点按后 10s）
+static char kSnapWatchDeadlineKey; // 点按后 30s 的观察窗截止
+static char kSnapWatchPendingKey;  // 观察轮次已约、未执行
+static char kSnapUserTookOverKey;  // 观察窗内用户碰过列表，点按意图取消
+
+// snap 专用的列表判定：isList: 要求 contentSize 高于视口，刷新重建内容
+// 那几轮 contentSize 会塌掉，列表直接"不存在"，snap 永远找不到它。
+// 这里只去掉这一条，其余（在窗内、竖向、压在顶栏下）照旧。
++ (BOOL)isSnapList:(UIScrollView *)list underBar:(UIView *)bar {
+    if (list.hidden || !list.window || list.window != bar.window) return NO;
+    if (list.contentSize.width > CGRectGetWidth(list.bounds) + 1 && list.pagingEnabled) return NO;
+    CGRect frame = [list convertRect:list.bounds toView:nil], barFrame = [bar convertRect:bar.bounds toView:nil];
+    if (CGRectGetWidth(CGRectIntersection(frame, list.window.bounds)) < CGRectGetWidth(list.window.bounds) / 2) return NO;
+    return CGRectGetMinY(frame) < CGRectGetMaxY(barFrame) - 1 && CGRectGetHeight(frame) > CGRectGetHeight(barFrame) * 2;
+}
+
++ (void)findSnapListIn:(UIView *)root underBar:(UIView *)bar best:(UIScrollView **)best {
+    if ([root isKindOfClass:UIScrollView.class] && [self isSnapList:(UIScrollView *)root underBar:bar] &&
+        (!*best || CGRectGetHeight(root.bounds) > CGRectGetHeight((*best).bounds)))
+        *best = (UIScrollView *)root;
+    for (UIView *view in root.subviews) [self findSnapListIn:view underBar:bar best:best];
+}
+
+// 列表里最靠上那张卡片在窗口里的 Y（没有可见 cell 就返回 NAN）。
+// 只认卡片本身的位置，不认 offset 写了什么——offset 写了不等于落到了。
++ (CGFloat)firstCardWindowYForList:(UIScrollView *)list {
+    if (![list respondsToSelector:@selector(visibleCells)]) return NAN;
+    NSArray *cells = ((NSArray *(*)(id, SEL))objc_msgSend)(list, @selector(visibleCells));
+    CGFloat minY = CGFLOAT_MAX;
+    for (UIView *cell in cells) {
+        if (![cell isKindOfClass:UIView.class] || cell.hidden) continue;
+        CGFloat y = CGRectGetMinY([cell convertRect:cell.bounds toView:nil]);
+        if (y < minY) minY = y;
+    }
+    return minY == CGFLOAT_MAX ? NAN : minY;
+}
+
 // 重复点首页标签后，把可见的首页列表对准真正的顶。
 // 真正的顶是第一排卡片贴着顶栏底边（homeFeedRestTopForList），不是
 // -adjustedContentInset.top：后者等于错位时的位置（实测 137~145pt），
@@ -487,47 +557,230 @@ static NSArray<NSArray *> *glassBars(void) {
 // 每 0.6s 看一轮，最多看到点后 10s：宿主自己的回顶动画还在跑、位置还在动，
 // 就等下一轮；刷新转圈还在转也等下一轮（抢改 offset 会打断它）；
 // 对准之后还要连续两轮都稳在目标上才收手——刷新结束那一下宿主可能晚一步
-// 又把它推回旧基准，推回去就再纠一次。用户正在拖就立刻停，不抢。
-+ (void)snapHomeFeedToTopUntil:(NSDate *)deadline lastOffset:(CGFloat)lastOffset settledRounds:(NSInteger)settledRounds {
+// 又把它推回旧基准，推回去就再纠一次。
+// 1.7.3：1.7.2 假定循环在跑、只改目标，但"停在 -137"也可能是循环根本没跑——
+// 顶栏离窗、列表减速那两轮在 1.7.2 是直接 return，循环无声死亡，且点按
+// 只有一次机会。所以这一版：所有"等一轮"的条件都改成约下一轮，不再有
+// 无声死亡；用户正在碰列表也只是这一轮暂停，等下一轮再看。
+// targetOverride：闭环校验纠过一次后的目标（NAN 表示每轮现算）。
++ (void)snapHomeFeedToTopUntil:(NSDate *)deadline lastOffset:(CGFloat)lastOffset settledRounds:(NSInteger)settledRounds targetOverride:(CGFloat)targetOverride {
     if (!deadline || [deadline timeIntervalSinceNow] <= 0) return;
+    UIView *bar = XHSNativeConfig.shared.homeBar;
+    if (bar) {
+        objc_setAssociatedObject(bar, &kSnapActiveKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(bar, &kSnapDeadlineKey, deadline, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if ([deadline timeIntervalSinceNow] <= 0) return;
         UIView *bar = XHSNativeConfig.shared.homeBar;
-        if (!bar || !bar.window) return;
+        if ([deadline timeIntervalSinceNow] <= 0) {
+            snapLog(@"snap: deadline, stop");
+            if (bar) {
+                objc_setAssociatedObject(bar, &kSnapActiveKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(bar, &kSnapDeadlineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            return;
+        }
+        if (!bar || !bar.window) {
+            // 顶栏被重建、短暂离窗都可能撞上这一轮，约下一轮而不是杀死循环。
+            snapLog(@"snap: bar without window, reschedule");
+            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:lastOffset settledRounds:0 targetOverride:targetOverride];
+            return;
+        }
         UIScrollView *list = nil;
-        [XHSNativeHelper findListIn:bar.superview underBar:bar best:&list];
+        [XHSNativeHelper findSnapListIn:bar.superview underBar:bar best:&list];
         if (!list) {
-            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:lastOffset settledRounds:0];
+            snapLog(@"snap: list not found, reschedule");
+            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:lastOffset settledRounds:0 targetOverride:targetOverride];
             return;
         }
-        if (list.dragging || list.decelerating || list.tracking) return;  // 用户接手了，停
+        if (list.dragging || list.decelerating || list.tracking) {
+            snapLog(@"snap: list busy dragging=%d decel=%d tracking=%d, reschedule", list.dragging, list.decelerating, list.tracking);
+            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:lastOffset settledRounds:0 targetOverride:targetOverride];
+            return;
+        }
         if ([XHSNativeLegacy isFeedListRefreshing:list]) {
-            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:lastOffset settledRounds:0];
+            snapLog(@"snap: refreshing, reschedule");
+            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:lastOffset settledRounds:0 targetOverride:targetOverride];
             return;
         }
-        CGFloat top = [XHSNativeLegacy homeFeedRestTopForList:list];
+        CGFloat top = isnan(targetOverride) ? [XHSNativeLegacy homeFeedRestTopForList:list] : targetOverride;
         if (isnan(top)) {
-            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:lastOffset settledRounds:0];
+            snapLog(@"snap: target NAN, reschedule");
+            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:lastOffset settledRounds:0 targetOverride:targetOverride];
             return;
         }
         CGFloat offset = list.contentOffset.y;
         BOOL moved = (lastOffset == CGFLOAT_MAX) || fabs(offset - lastOffset) > 1.0;
         if (fabs(offset - top) <= 1.0) {
-            if (!moved && settledRounds + 1 >= 2) return;  // 连续两轮稳在目标上，收手
-            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:offset settledRounds:(!moved ? settledRounds + 1 : 0)];
+            if (!moved) {
+                // 闭环校验：offset 到了不等于卡片到了。第一张卡片实际在窗口里的 Y
+                // 才是用户看到的顶；还差几 pt 就按实测位置再纠一次（只纠一次，
+                // 纠完的目标就按实测的算，不再回头比名义目标）。
+                if (isnan(targetOverride)) {
+                    CGFloat barBottom = CGRectGetMaxY([bar convertRect:bar.bounds toView:nil]);
+                    CGFloat cardY = [XHSNativeHelper firstCardWindowYForList:list];
+                    if (!isnan(cardY) && cardY - barBottom > 3.0 && cardY - barBottom <= 100.0) {
+                        CGFloat fixed = offset + (cardY - barBottom);
+                        snapLog(@"snap: closed-loop fix off=%.1f cardY=%.1f barBottom=%.1f -> %.1f", offset, cardY, barBottom, fixed);
+                        [list setContentOffset:CGPointMake(list.contentOffset.x, fixed) animated:YES];
+                        [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:fixed settledRounds:0 targetOverride:fixed];
+                        return;
+                    }
+                }
+                if (settledRounds + 1 >= 2) {
+                    snapLog(@"snap: settled at %.1f, done", offset);
+                    objc_setAssociatedObject(bar, &kSnapActiveKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    objc_setAssociatedObject(bar, &kSnapDeadlineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    return;
+                }
+            }
+            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:offset settledRounds:(!moved ? settledRounds + 1 : 0) targetOverride:targetOverride];
             return;
         }
         if (fabs(offset - top) > 100.0 || moved) {
-            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:offset settledRounds:0];
+            snapLog(@"snap: off=%.1f top=%.1f moved=%d, wait", offset, top, moved);
+            [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:offset settledRounds:0 targetOverride:targetOverride];
             return;
         }
+        snapLog(@"snap: correcting off=%.1f -> top=%.1f", offset, top);
         [list setContentOffset:CGPointMake(list.contentOffset.x, top) animated:YES];
-        [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:top settledRounds:0];
+        [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:top settledRounds:0 targetOverride:targetOverride];
     });
 }
 
+// 点按后 30s 的观察窗：snap 只有点按那一次机会，刷新吃掉 10s 窗口就再也没人纠。
+// 观察窗每 1s 看一次：列表停稳了、没在刷新、没人碰、还在顶附近（离目标 ≤100pt，
+// 用户自己滑远了就不管）而 snap 没在跑，就再起一轮 snap。用户一碰列表就作废。
++ (void)watchHomeFeedTopUntil:(NSDate *)deadline lastOffset:(CGFloat)lastOffset {
+    UIView *bar = XHSNativeConfig.shared.homeBar;
+    if (!bar) return;
+    if ([deadline timeIntervalSinceNow] <= 0) {
+        snapLog(@"watch: window over, stop");
+        objc_setAssociatedObject(bar, &kSnapWatchPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(bar, &kSnapWatchDeadlineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    if ([objc_getAssociatedObject(bar, &kSnapUserTookOverKey) boolValue]) {
+        snapLog(@"watch: user took over, stop");
+        objc_setAssociatedObject(bar, &kSnapWatchPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(bar, &kSnapWatchDeadlineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    objc_setAssociatedObject(bar, &kSnapWatchPendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *wbar = XHSNativeConfig.shared.homeBar;
+        if (!wbar) return;
+        objc_setAssociatedObject(wbar, &kSnapWatchPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if ([deadline timeIntervalSinceNow] <= 0) {
+            snapLog(@"watch: window over, stop");
+            objc_setAssociatedObject(wbar, &kSnapWatchDeadlineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+        if ([objc_getAssociatedObject(wbar, &kSnapUserTookOverKey) boolValue]) {
+            snapLog(@"watch: user took over, stop");
+            objc_setAssociatedObject(wbar, &kSnapWatchDeadlineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+        if (!wbar.window) {
+            snapLog(@"watch: bar without window, reschedule");
+            [XHSNativeHelper watchHomeFeedTopUntil:deadline lastOffset:lastOffset];
+            return;
+        }
+        UIScrollView *list = nil;
+        [XHSNativeHelper findSnapListIn:wbar.superview underBar:wbar best:&list];
+        if (!list) {
+            snapLog(@"watch: list not found, reschedule");
+            [XHSNativeHelper watchHomeFeedTopUntil:deadline lastOffset:lastOffset];
+            return;
+        }
+        if (list.dragging || list.tracking) {
+            snapLog(@"watch: user took over (dragging=%d tracking=%d), stop", list.dragging, list.tracking);
+            objc_setAssociatedObject(wbar, &kSnapUserTookOverKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(wbar, &kSnapWatchDeadlineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+        if (list.decelerating) {
+            snapLog(@"watch: decelerating, reschedule");
+            [XHSNativeHelper watchHomeFeedTopUntil:deadline lastOffset:lastOffset];
+            return;
+        }
+        if ([XHSNativeLegacy isFeedListRefreshing:list]) {
+            snapLog(@"watch: refreshing, reschedule");
+            [XHSNativeHelper watchHomeFeedTopUntil:deadline lastOffset:lastOffset];
+            return;
+        }
+        CGFloat top = [XHSNativeLegacy homeFeedRestTopForList:list];
+        if (isnan(top)) {
+            snapLog(@"watch: target NAN, reschedule");
+            [XHSNativeHelper watchHomeFeedTopUntil:deadline lastOffset:lastOffset];
+            return;
+        }
+        CGFloat offset = list.contentOffset.y;
+        BOOL settled = (lastOffset != CGFLOAT_MAX) && fabs(offset - lastOffset) <= 1.0;
+        if (!settled) {
+            [XHSNativeHelper watchHomeFeedTopUntil:deadline lastOffset:offset];
+            return;
+        }
+        if (fabs(offset - top) <= 3.0) {
+            snapLog(@"watch: at top off=%.1f, done", offset);
+            objc_setAssociatedObject(wbar, &kSnapWatchDeadlineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+        if (fabs(offset - top) > 100.0) {
+            // 用户自己滑远了：不是"回顶没到位"，观察窗收手，不把人拉回来。
+            snapLog(@"watch: user scrolled away off=%.1f, stop", offset);
+            objc_setAssociatedObject(wbar, &kSnapWatchDeadlineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+        if ([objc_getAssociatedObject(wbar, &kSnapActiveKey) boolValue]) {
+            snapLog(@"watch: snap active, wait");
+            [XHSNativeHelper watchHomeFeedTopUntil:deadline lastOffset:offset];
+            return;
+        }
+        snapLog(@"watch: stuck off=%.1f top=%.1f, re-trigger snap", offset, top);
+        [XHSNativeHelper snapHomeFeedToTopUntil:[NSDate dateWithTimeIntervalSinceNow:10.0] lastOffset:CGFLOAT_MAX settledRounds:0 targetOverride:NAN];
+        [XHSNativeHelper watchHomeFeedTopUntil:deadline lastOffset:offset];
+    });
+}
+
+// extend 布局时调用：点按的 30s 观察窗还没挂上（点按时顶栏不在窗口里），
+// 而列表还差一截没贴顶，就把观察窗挂上。点按意图过期了不新建——
+// 没有点按就永远不挂，绝不在用户正常滚动时把人拉回顶部。
++ (void)armHomeFeedTopWatchIfNeeded {
+    UIView *bar = XHSNativeConfig.shared.homeBar;
+    if (!bar || !bar.window) return;
+    NSDate *watchDeadline = objc_getAssociatedObject(bar, &kSnapWatchDeadlineKey);
+    if (!watchDeadline || [watchDeadline timeIntervalSinceNow] <= 0) return;
+    if ([objc_getAssociatedObject(bar, &kSnapWatchPendingKey) boolValue]) return;
+    if ([objc_getAssociatedObject(bar, &kSnapUserTookOverKey) boolValue]) return;
+    UIScrollView *list = nil;
+    [self findSnapListIn:bar.superview underBar:bar best:&list];
+    if (!list || list.dragging || list.decelerating || list.tracking) return;
+    if ([XHSNativeLegacy isFeedListRefreshing:list]) return;
+    CGFloat top = [XHSNativeLegacy homeFeedRestTopForList:list];
+    if (isnan(top)) return;
+    CGFloat offset = list.contentOffset.y;
+    if (fabs(offset - top) <= 3.0 || fabs(offset - top) > 100.0) return;
+    snapLog(@"watch: armed late by extend, off=%.1f top=%.1f", offset, top);
+    [self watchHomeFeedTopUntil:watchDeadline lastOffset:CGFLOAT_MAX];
+}
+
 + (void)snapHomeFeedToTopAfterReselect {
-    [self snapHomeFeedToTopUntil:[NSDate dateWithTimeIntervalSinceNow:10.0] lastOffset:CGFLOAT_MAX settledRounds:0];
+    UIView *bar = XHSNativeConfig.shared.homeBar;
+    NSDate *activeDeadline = bar ? objc_getAssociatedObject(bar, &kSnapDeadlineKey) : nil;
+    if (bar && [objc_getAssociatedObject(bar, &kSnapActiveKey) boolValue] && activeDeadline && [activeDeadline timeIntervalSinceNow] > 0) {
+        snapLog(@"snap: already active, skip");
+        return;
+    }
+    snapLog(@"snap: reselect, start 10s loop + 30s watch");
+    [self snapHomeFeedToTopUntil:[NSDate dateWithTimeIntervalSinceNow:10.0] lastOffset:CGFLOAT_MAX settledRounds:0 targetOverride:NAN];
+    // 观察窗：点按后 30s 内，刷新结束、列表停稳还差一截就再起一轮
+    NSDate *watchDeadline = [NSDate dateWithTimeIntervalSinceNow:30.0];
+    if (bar) {
+        objc_setAssociatedObject(bar, &kSnapWatchDeadlineKey, watchDeadline, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(bar, &kSnapUserTookOverKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [self watchHomeFeedTopUntil:watchDeadline lastOffset:CGFLOAT_MAX];
+    }
 }
 
 // 重复点当前标签。小红书的每个标签页都实现了 XYTabbarClicked（首页是回到顶部并刷新），
