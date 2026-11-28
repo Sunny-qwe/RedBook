@@ -985,6 +985,13 @@ static char kBarEdgeKey, kSoftEdgeKey, kPublishKey, kSegmentGlassKey, kChannelTi
     if (![titles isEqualToArray:wanted]) [(id)segment setTitles:wanted];
 }
 
+// 禁用液态玻璃时没有玻璃顶栏，只找出频道控件改名、藏红线
++ (void)customizeChannelsOfBar:(UIView *)bar {
+    XHSNativeConfig.shared.homeBar = bar;
+    for (UIView *view in bar.subviews)
+        if ([NSStringFromClass(view.class) isEqualToString:@"XYSegmentControl"]) return [self customizeChannels:view];
+}
+
 // 首页的频道页（关注 发现 同城）都由 childViewModels 提供，标题、分页、按频道找下标都从这里取，
 // 在这一处过滤就能整个藏掉，排序也在这里。全藏了就不过滤
 + (NSArray *)visibleChannels:(NSArray *)children {
@@ -1555,8 +1562,9 @@ static void darken(UIView *glass) {
         if (!glass && ([option[1] isEqual:kXHSNativeGlassMessages] || [option[1] isEqual:kXHSNativeGlassChat])) continue;
         [rows addObject:switchRow(option[0], [config boolForKey:option[1]], [@"pref." stringByAppendingString:option[1]])];
     }
+    [rows addObject:switchRow(@"禁用液态玻璃", config.isGlassDisabled, [@"pref." stringByAppendingString:kXHSNativeDisableGlass])];
     [rows addObject:gap(8)];
-    [rows addObject:row(@"label", rowTitle(@"下次进入页面时生效。"), @"glass.note")];
+    [rows addObject:row(@"label", rowTitle(@"下次进入页面时生效。\n禁用液态玻璃后重启小红书生效。"), @"glass.note")];
     [rows addObject:gap(24)];
 
     [rows addObject:row(@"label", rowTitle(@"不透明度"), @"fillHeading")];
@@ -1734,23 +1742,49 @@ static void darken(UIView *glass) {
 
 + (void)handleSwitch:(NSString *)identity on:(BOOL)on {
     XHSNativeConfig *config = XHSNativeConfig.shared;
-    if ([identity hasPrefix:@"pref."]) [config setBool:on forKey:[identity substringFromIndex:5]];
-    else if ([identity hasPrefix:@"tab."]) [config setTab:[identity substringFromIndex:4] hidden:!on];
+    if ([identity hasPrefix:@"pref."]) {
+        NSString *key = [identity substringFromIndex:5];
+        [config setBool:on forKey:key];
+        if ([key isEqualToString:kXHSNativeDisableGlass]) return;
+    } else if ([identity hasPrefix:@"tab."]) [config setTab:[identity substringFromIndex:4] hidden:!on];
     else if ([identity hasPrefix:@"channel."]) [config setChannel:[identity substringFromIndex:8].integerValue hidden:!on];
     [self applySettings];
 }
 
+// 开关所在那一行的选项
++ (NSString *)identityForSwitch:(id)control inPage:(XHSNativeSettingsPage *)page {
+    UIView *cell = [control isKindOfClass:UIView.class] ? control : nil;
+    while (cell && ![cell isKindOfClass:UITableViewCell.class]) cell = cell.superview;
+    NSIndexPath *path = cell ? [page.tableView indexPathForCell:(UITableViewCell *)cell] : nil;
+    NSArray *options = [page.model valueForKey:@"options"];
+    if (!path || ![options isKindOfClass:NSArray.class] || path.row >= (NSInteger)options.count) return nil;
+    id identity = [options[path.row] valueForKey:@"identity"];
+    return [identity isKindOfClass:NSString.class] ? identity : nil;
+}
+
 + (void)applySettings {
-    [self rebuildTabs];
     [XHSNativeConfig.shared.homeBar setNeedsLayout];
+    if (![self isLayoutEnabledForCurrentLaunch]) return;
+    [self rebuildTabs];
     if (![self supportsGlass]) [XHSNativeLegacy applyLegacySettings];
 }
 
 #pragma mark - 系统版本
 
+// 玻璃相关的 hook 只在启动时注册，这次启动按启动时的设置算
++ (BOOL)isLayoutEnabledForCurrentLaunch {
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{ enabled = !XHSNativeConfig.shared.isGlassDisabled; });
+    return enabled;
+}
+
+// 不用 @available：有的 Theos SDK 没导出 ___isPlatformVersionAtLeast，链接不过
 + (BOOL)supportsGlass {
-    if (@available(iOS 26.0, *)) return YES;
-    return NO;
+    static dispatch_once_t once;
+    static BOOL glass;
+    dispatch_once(&once, ^{ glass = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26; });
+    return glass;
 }
 
 #pragma mark - iOS 27.1 以下
