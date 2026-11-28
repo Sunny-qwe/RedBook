@@ -556,6 +556,8 @@
 
 #pragma mark - 评论半屏
 
+%group Layout
+
 %hook XYCommentHalfBar
 - (void)layoutSubviews {
     %orig;
@@ -587,6 +589,8 @@
     %orig;
     [XHSNativeHelper recenterAuthorRow:self];
 }
+%end
+
 %end
 
 // 双击图片：进大图并放大，不点赞
@@ -865,8 +869,6 @@ static char kAskedKey;
 
 %end
 
-%end
-
 #pragma mark - 视频页
 
 %hook XYVFHeadView
@@ -881,6 +883,8 @@ static char kAskedKey;
     %orig;
     [XHSNativeHelper layoutVideoEngage:self];
 }
+%end
+
 %end
 
 #pragma mark - 设置界面
