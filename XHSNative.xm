@@ -493,6 +493,8 @@
 %hook XYPFProfileV2NavigationBar
 - (void)layoutSubviews {
     %orig;
+    // 标题区的小头像彻底去掉，在顶部和滚上去都不显示（和低系统那份一样）。
+    [XHSNativeHelper hideProfileTitleAvatarInBar:self];
     static char leftKey, rightKey;
     UIView *menu = [self homeMenuButton];
     BOOL enabled = [XHSNativeConfig.shared boolForKey:kXHSNativeGlassProfile] && ![self usesDuoNavigation] && [XHSNativeHelper isVisible:menu] && menu.superview == self;
