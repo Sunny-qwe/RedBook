@@ -935,6 +935,35 @@ static UIScrollView *findActiveFeedScrollView(UIView *root) {
     return nil;
 }
 
+static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBottom);
+
+// 列表顶部修正的落下标记（文件级，供重试逻辑共用）
+static char kAppliedHomeTopKey;
+// 待执行的重试是否已挂上、已约了几次（冷启动重试用）
+static char kHomeTopRetryPendingKey;
+static char kHomeTopRetryCountKey;
+
+// 冷启动时首次加载还没结束，applyHomeTopInset 会因为刷新加载中直接返回；
+// 加载结束之后又不会再有布局触发它，列表会一直卡在错 59pt 的位置，直到用户
+// 第一次滚动才修好。加载中被跳过时约 0.5s 后再试一次，最多 10 次（约 5s，
+// 首次加载一般远不到这么久）；修正一旦落下就不再约；同一时间只挂一个待执行的重试。
+static void scheduleHomeTopInsetRetry(UIScrollView *sv, CGFloat targetTop, CGFloat safeBottom) {
+    if (!sv.window) return;
+    if ([objc_getAssociatedObject(sv, &kHomeTopRetryPendingKey) boolValue]) return;
+    NSInteger attempts = [objc_getAssociatedObject(sv, &kHomeTopRetryCountKey) integerValue];
+    if (attempts >= 10) return;
+    objc_setAssociatedObject(sv, &kHomeTopRetryPendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(sv, &kHomeTopRetryCountKey, @(attempts + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UIScrollView *weakSV = sv;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIScrollView *strongSV = weakSV;
+        if (!strongSV || !strongSV.window) return;
+        objc_setAssociatedObject(strongSV, &kHomeTopRetryPendingKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (strongSV.dragging || strongSV.decelerating) return;  // 用户正在滑，这轮交给滚动触发的正常流程
+        applyHomeTopInset(strongSV, targetTop, safeBottom);
+    });
+}
+
 static BOOL syncPullToRefreshInset(UIScrollView *sv, CGFloat targetTop, CGFloat *refreshHeightOut) {
     BOOL loading = NO;
     CGFloat refreshH = 60;
@@ -957,8 +986,21 @@ static BOOL syncPullToRefreshInset(UIScrollView *sv, CGFloat targetTop, CGFloat 
     return loading;
 }
 
+// 下拉刷新是不是正在转（只判断，不改 inset）。和 syncPullToRefreshInset 的判定一致，
+// 但不带 inset.top > targetTop + 10 那个条件：这里宁可多等一轮，也不在刷新中途抢 offset。
++ (BOOL)isFeedListRefreshing:(UIScrollView *)list {
+    for (UIView *sub in list.subviews) {
+        if (![sub respondsToSelector:@selector(originalTopInset)]) continue;
+        if ([sub respondsToSelector:@selector(isAnimating)] && ((BOOL (*)(id, SEL))objc_msgSend)(sub, @selector(isAnimating))) return YES;
+        if ([sub respondsToSelector:@selector(state)]) {
+            NSInteger st = ((NSInteger (*)(id, SEL))objc_msgSend)(sub, @selector(state));
+            if (st >= 2) return YES;
+        }
+    }
+    return NO;
+}
+
 static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBottom) {
-    static char kAppliedHomeTopKey;
     if ([view isKindOfClass:UIScrollView.class]) {
         UIScrollView *sv = (UIScrollView *)view;
         if (CGRectGetHeight(sv.bounds) < 200) return;
@@ -980,7 +1022,10 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
             }
             // 先同步 XYPullToRefreshView.originalTopInset；刷新加载中绝不改写 contentInset，
             // 避免在 stopAnimating -> resetScrollViewContentInset 收尾瞬间（isAnimating 尚未清零）把 inset.top 写回 targetTop+60 导致永久卡死在 204
-            if (syncPullToRefreshInset(sv, targetTop, NULL)) return;
+            if (syncPullToRefreshInset(sv, targetTop, NULL)) {
+                scheduleHomeTopInsetRetry(sv, targetTop, safeBottom);
+                return;
+            }
             if (fabs(inset.top - targetTop) > 0.5 || insetChanged) {
                 BOOL wasAtTop = (!prevApplied && sv.contentOffset.y <= 2.0)
                     || fabs(sv.contentOffset.y + oldInsetTop) < 2.0
@@ -1161,11 +1206,42 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
 
 + (void)layoutProfileBar:(XYPFProfileV2NavigationBar *)bar {
     static char leftKey, rightKey;
+    static char kProfileBarStateKey;
+    // 小头像每轮都要重新藏（宿主的淡入逻辑会把它放出来），放缓存判断前面。
+    [XHSNativeHelper hideProfileTitleAvatarInBar:bar];
     UIView *menu = [bar homeMenuButton];
     UIView *share = [bar shareButton], *scan = [bar scanButton], *edit = [bar editButton];
     BOOL enabled = [XHSNativeConfig.shared boolForKey:kXHSNativeGlassProfile] && ![bar usesDuoNavigation] && [XHSNativeHelper isVisible:menu] && menu.superview == bar;
+    // 滚动时导航栏会反复布局，但菜单/分享/扫一扫/编辑的位置、显隐和开关状态大多一帧
+    // 都不变；上一轮算过且什么都没变，就不再重复写 frame、重算玻璃底板——否则每帧都在
+    // 做 KVC、关联对象记账和玻璃重渲染，个人页滚起来就卡。输入变了（转屏、按钮换位、
+    // 开关拨动）再重算，视觉结果和原来一模一样。
+    NSArray *state = @[
+        [NSValue valueWithCGRect:bar.bounds],
+        [NSValue valueWithCGRect:menu.frame],
+        [NSValue valueWithCGRect:share.frame],
+        [NSValue valueWithCGRect:scan.frame],
+        [NSValue valueWithCGRect:edit.frame],
+        @(enabled),
+        @([XHSNativeHelper isVisible:menu]),
+        @([XHSNativeHelper isVisible:share]),
+        @([XHSNativeHelper isVisible:scan]),
+        @([XHSNativeHelper isVisible:edit]),
+        menu.superview ?: [NSNull null],
+        share.superview ?: [NSNull null],
+        scan.superview ?: [NSNull null],
+        edit.superview ?: [NSNull null],
+        @(menu ? [bar.subviews indexOfObjectIdenticalTo:menu] : NSNotFound),
+        @(share ? [bar.subviews indexOfObjectIdenticalTo:share] : NSNotFound),
+        @(scan ? [bar.subviews indexOfObjectIdenticalTo:scan] : NSNotFound),
+        @(edit ? [bar.subviews indexOfObjectIdenticalTo:edit] : NSNotFound),
+        @(bar.window.safeAreaInsets.top),
+    ];
+    if ([state isEqualToArray:objc_getAssociatedObject(bar, &kProfileBarStateKey)]) return;
+    objc_setAssociatedObject(bar, &kProfileBarStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (!enabled) {
         [XHSNativeViewState restoreOwner:bar];
+        [XHSNativeHelper hideProfileTitleAvatarInBar:bar];
         return;
     }
 
