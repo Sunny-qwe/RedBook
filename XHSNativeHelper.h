@@ -64,6 +64,7 @@
 #pragma mark - 页面
 
 + (void)extendTabPage:(UIViewController *)page;
++ (void)hideProfileTitleAvatarInBar:(UIView *)bar;
 + (void)layoutNotePage:(UIViewController *)page;
 + (void)layoutNoteTop:(UIView *)bar;
 + (void)recenterAuthorRow:(UIView *)row;
