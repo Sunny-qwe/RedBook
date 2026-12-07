@@ -36,6 +36,7 @@
 + (void)plateHomeBar:(UIView *)bar menu:(UIView *)menu button:(UIView *)button;
 + (void)extendHomeFeedUnderNaviBar:(UIView *)naviBar;
 + (BOOL)isFeedListRefreshing:(UIScrollView *)list;
++ (CGFloat)channelBarHeightForList:(UIScrollView *)list;
 + (CGFloat)homeFeedRestTopForList:(UIScrollView *)list;
 + (void)layoutProfileBar:(XYPFProfileV2NavigationBar *)bar;
 + (void)adjustNoteBottomInStack:(UIView *)stack;

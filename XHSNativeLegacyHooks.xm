@@ -215,6 +215,40 @@ static char kPreviousPageKey;
 
 %end
 
+// 点击状态栏返回顶部时，确保首页列表一步到位滚到真正的顶（包含频道栏高度），
+// 并在回顶动画结束后补检一次，防止瀑布流动态算高导致停在半路。
+%hook UIScrollView
+
+- (BOOL)_scrollToTopIfPossible:(BOOL)possible {
+    BOOL handled = %orig;
+    UIView *homeBar = XHSNativeConfig.shared.homeBar;
+    if (homeBar && homeBar.window && [self isDescendantOfView:homeBar.superview] &&
+        [XHSNativeHelper isSnapList:self underBar:homeBar]) {
+        [XHSNativeLegacy extendHomeFeedUnderNaviBar:homeBar];
+        CGFloat top = [XHSNativeLegacy homeFeedRestTopForList:self];
+        if (!isnan(top) && self.contentOffset.y > top + 1.0) {
+            [self setContentOffset:CGPointMake(self.contentOffset.x, top) animated:YES];
+            handled = YES;
+            __weak UIScrollView *weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                UIScrollView *sv = weakSelf;
+                UIView *bar = XHSNativeConfig.shared.homeBar;
+                if (!sv || !sv.window || !bar || !bar.window) return;
+                if (sv.dragging || sv.tracking || sv.decelerating) return;
+                if ([XHSNativeLegacy isFeedListRefreshing:sv]) return;
+                [XHSNativeLegacy extendHomeFeedUnderNaviBar:bar];
+                CGFloat restTop = [XHSNativeLegacy homeFeedRestTopForList:sv];
+                if (!isnan(restTop) && sv.contentOffset.y > restTop + 2.0 && sv.contentOffset.y < restTop + 200.0) {
+                    [sv setContentOffset:CGPointMake(sv.contentOffset.x, restTop) animated:YES];
+                }
+            });
+        }
+    }
+    return handled;
+}
+
+%end
+
 #pragma mark - 个人页
 
 %hook XYPFProfileV2NavigationBar

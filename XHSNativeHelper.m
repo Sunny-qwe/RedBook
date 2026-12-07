@@ -617,11 +617,11 @@ static char kSnapUserTookOverKey;  // 观察窗内用户碰过列表，点按意
                 // 才是用户看到的顶；还差几 pt 就按实测位置再纠一次（只纠一次，
                 // 纠完的目标就按实测的算，不再回头比名义目标）。
                 if (isnan(targetOverride)) {
-                    CGFloat barBottom = CGRectGetMaxY([bar convertRect:bar.bounds toView:nil]);
+                    CGFloat expectedTopY = CGRectGetMaxY([bar convertRect:bar.bounds toView:nil]) + [XHSNativeLegacy channelBarHeightForList:list];
                     CGFloat cardY = [XHSNativeHelper firstCardWindowYForList:list];
-                    if (!isnan(cardY) && cardY - barBottom > 3.0 && cardY - barBottom <= 100.0) {
-                        CGFloat fixed = offset + (cardY - barBottom);
-                        snapLog(@"snap: closed-loop fix off=%.1f cardY=%.1f barBottom=%.1f -> %.1f", offset, cardY, barBottom, fixed);
+                    if (!isnan(cardY) && cardY - expectedTopY > 3.0 && cardY - expectedTopY <= 100.0) {
+                        CGFloat fixed = offset + (cardY - expectedTopY);
+                        snapLog(@"snap: closed-loop fix off=%.1f cardY=%.1f expectedTopY=%.1f -> %.1f", offset, cardY, expectedTopY, fixed);
                         [list setContentOffset:CGPointMake(list.contentOffset.x, fixed) animated:YES];
                         [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:fixed settledRounds:0 targetOverride:fixed];
                         return;
@@ -1456,22 +1456,104 @@ static void darken(UIView *glass) {
 
 + (void)layoutVideoHead:(UIView *)head {
     if (![XHSNativeConfig.shared boolForKey:kXHSNativeGlassVideo]) return;
+    CGFloat headW = CGRectGetWidth(head.bounds);
     CGFloat middle = CGRectGetMidX(head.bounds);
-    CGRect left = CGRectNull, right = CGRectNull;
+    CGRect left = CGRectNull, right = CGRectNull, middleBar = CGRectNull;
+    NSUInteger leftCount = 0, rightCount = 0;
+    UIView *leftSingle = nil, *rightSingle = nil;
     UIView *lowest = nil;
     for (UIView *view in head.subviews) {
         if ([XHSNativeLegacy isGlassView:view]) continue;
         lowest = lowest ?: view;
-        if (![view isKindOfClass:UIControl.class] || ![self isVisible:view]) continue;
-        if (CGRectGetMidX(view.frame) < middle) left = CGRectUnion(left, view.frame);
-        else right = CGRectUnion(right, view.frame);
+        if (![self isVisible:view]) continue;
+        // 中间的视频搜索条等宽控件（宽度 > 80pt 且非整宽容器），单独记录用于避让，不并入左右按钮胶囊
+        CGFloat w = CGRectGetWidth(view.frame), h = CGRectGetHeight(view.frame);
+        if (w > 80 && w < headW - 40 && h >= 24 && h <= 60) {
+            middleBar = CGRectUnion(middleBar, view.frame);
+            continue;
+        }
+        if (![view isKindOfClass:UIControl.class]) continue;
+        if (CGRectGetMidX(view.frame) < middle) {
+            left = CGRectUnion(left, view.frame);
+            leftSingle = (++leftCount == 1) ? view : nil;
+        } else {
+            right = CGRectUnion(right, view.frame);
+            rightSingle = (++rightCount == 1) ? view : nil;
+        }
     }
     if (!lowest) return;
-    CGRect (^around)(CGRect) = ^CGRect(CGRect buttons) {
-        return CGRectIsNull(buttons) ? CGRectZero : CGRectMake(CGRectGetMinX(buttons) - 9, CGRectGetMidY(buttons) - 22, CGRectGetWidth(buttons) + 18, 44);
+
+    CGRect (^around)(CGRect, CGFloat) = ^CGRect(CGRect buttons, CGFloat height) {
+        return CGRectIsNull(buttons) ? CGRectZero : CGRectMake(CGRectGetMinX(buttons) - 9, CGRectGetMidY(buttons) - height / 2.0, CGRectGetWidth(buttons) + 18, height);
     };
-    darken([self plateOn:head key:&kVideoLeftKey below:lowest frame:around(left) bar:kXHSNativeBarVideoTop]);
-    darken([self plateOn:head key:&kVideoRightKey below:lowest frame:around(right) bar:kXHSNativeBarVideoTop]);
+    CGFloat (^iconCenterX)(UIView *) = ^CGFloat(UIView *view) {
+        if ([view isKindOfClass:UIButton.class]) {
+            UIImageView *iv = ((UIButton *)view).imageView;
+            if (iv && !iv.hidden && CGRectGetWidth(iv.bounds) > 0) {
+                return [head convertPoint:CGPointMake(CGRectGetMidX(iv.bounds), CGRectGetMidY(iv.bounds)) fromView:iv].x;
+            }
+        }
+        return CGRectGetMidX(view.frame);
+    };
+
+    CGRect leftPlate = CGRectZero, rightPlate = CGRectZero;
+    if (CGRectIsNull(middleBar)) {
+        leftPlate = around(left, 44);
+        rightPlate = around(right, 44);
+    } else {
+        // 中间有搜索条时，单按钮按圆形对齐搜索条高度，并强制与搜索条保持至少 6pt 间距避免重叠
+        CGFloat side = MIN(44, MAX(36, round(CGRectGetHeight(middleBar))));
+        CGFloat midY = CGRectGetMidY(middleBar);
+        if (!CGRectIsNull(left)) {
+            if (leftSingle) {
+                CGFloat cx = iconCenterX(leftSingle);
+                leftPlate = CGRectMake(round(cx - side / 2.0), round(midY - side / 2.0), side, side);
+            } else {
+                leftPlate = around(left, side);
+                leftPlate.origin.y = round(midY - side / 2.0);
+            }
+            CGFloat maxLeftX = CGRectGetMinX(middleBar) - 6;
+            if (CGRectGetMaxX(leftPlate) > maxLeftX) {
+                CGFloat shift = CGRectGetMaxX(leftPlate) - maxLeftX;
+                leftPlate.origin.x = MAX(6, CGRectGetMinX(leftPlate) - shift);
+                if (CGRectGetMaxX(leftPlate) > maxLeftX) {
+                    leftPlate.size.width = MAX(32, maxLeftX - CGRectGetMinX(leftPlate));
+                }
+            }
+        }
+        if (!CGRectIsNull(right)) {
+            if (rightSingle) {
+                CGFloat cx = iconCenterX(rightSingle);
+                rightPlate = CGRectMake(round(cx - side / 2.0), round(midY - side / 2.0), side, side);
+            } else {
+                rightPlate = around(right, side);
+                rightPlate.origin.y = round(midY - side / 2.0);
+            }
+            CGFloat minRightX = CGRectGetMaxX(middleBar) + 6;
+            CGFloat maxRightEdge = headW - 6;
+            if (CGRectGetMinX(rightPlate) < minRightX) {
+                CGFloat shift = minRightX - CGRectGetMinX(rightPlate);
+                CGFloat newMaxX = MIN(maxRightEdge, CGRectGetMaxX(rightPlate) + shift);
+                rightPlate.origin.x = newMaxX - CGRectGetWidth(rightPlate);
+                if (CGRectGetMinX(rightPlate) < minRightX) {
+                    CGFloat trim = minRightX - CGRectGetMinX(rightPlate);
+                    rightPlate.origin.x = minRightX;
+                    rightPlate.size.width = MAX(32, CGRectGetWidth(rightPlate) - trim);
+                }
+            }
+        }
+    }
+
+    if (!CGRectIsEmpty(leftPlate) && !CGRectIsEmpty(rightPlate) && CGRectGetMaxX(leftPlate) > CGRectGetMinX(rightPlate) - 8) {
+        CGFloat split = round((CGRectGetMaxX(leftPlate) + CGRectGetMinX(rightPlate)) / 2.0);
+        leftPlate.size.width = MAX(32, split - 4 - CGRectGetMinX(leftPlate));
+        CGFloat newRightX = split + 4;
+        rightPlate.size.width = MAX(32, CGRectGetMaxX(rightPlate) - newRightX);
+        rightPlate.origin.x = newRightX;
+    }
+
+    darken([self plateOn:head key:&kVideoLeftKey below:lowest frame:leftPlate bar:kXHSNativeBarVideoTop]);
+    darken([self plateOn:head key:&kVideoRightKey below:lowest frame:rightPlate bar:kXHSNativeBarVideoTop]);
 }
 
 + (void)layoutVideoEngage:(UIView *)bar {

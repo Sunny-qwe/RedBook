@@ -1009,17 +1009,27 @@ static BOOL syncPullToRefreshInset(UIScrollView *sv, CGFloat targetTop, CGFloat 
     return NO;
 }
 
-// 首页列表停稳时第一排卡片应贴着顶栏底边（barBottom），而不是 -adjustedContentInset.top。
-// targetTop = barBottom + channelBarH 预留了频道行的位置，但频道行在顶部是折叠收起的
-// （foldOffset 顶满、alpha 归零），所以内容真正贴顶时 offset = 列表顶边 - barBottom；
-// 1.7.1 用 -adjustedContentInset.top 当目标，正好等于错位时的位置（实测 137~145pt），
-// 回顶纠偏即使跑了也是把列表“纠”回错位。算不出（顶栏或列表不在窗口里）就返回 NAN，调用方不碰 offset。
+static char kCachedChannelBarHKey;
+
++ (CGFloat)channelBarHeightForList:(UIScrollView *)list {
+    UIView *root = XHSNativeConfig.shared.homeBar.superview;
+    for (UIView *v = list; v && v != root; v = v.superview) {
+        NSNumber *cached = objc_getAssociatedObject(v, &kCachedChannelBarHKey);
+        if (cached) return [cached doubleValue];
+    }
+    return 0;
+}
+
+// 首页列表停稳时应停在 -targetTop（即 barBottom + channelBarH）：
+// 有二级频道栏的页面（如「发现」）顶部留出频道栏高度并完整显示频道栏，
+// 第一排卡片紧接在频道栏下方；没有二级频道栏的页面 channelBarH 为 0，贴着顶栏底边。
 + (CGFloat)homeFeedRestTopForList:(UIScrollView *)list {
     UIView *bar = XHSNativeConfig.shared.homeBar;
     if (!bar || !bar.window || !list || !list.window) return NAN;
     CGFloat barBottom = CGRectGetMaxY([bar convertRect:bar.bounds toView:nil]);
     CGFloat listMinY = CGRectGetMinY([list convertRect:list.bounds toView:nil]);
-    return listMinY - barBottom;
+    CGFloat channelBarH = [self channelBarHeightForList:list];
+    return listMinY - (barBottom + channelBarH);
 }
 
 static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBottom) {
@@ -1055,10 +1065,8 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                 inset.top = targetTop;
                 sv.contentInset = inset;
                 if (wasAtTop) {
-                    // 停在 -targetTop 时第一排卡片在 137~145pt，顶栏下留一段白；
-                    // 真正贴顶是 -barBottom（频道行已折叠），见 homeFeedRestTopForList。
-                    CGFloat restTop = [XHSNativeLegacy homeFeedRestTopForList:sv];
-                    if (!isnan(restTop)) sv.contentOffset = CGPointMake(sv.contentOffset.x, restTop);
+                    // 停在 -targetTop，使二级频道栏在顶部完整显示，第一排卡片紧接在频道栏下方。
+                    sv.contentOffset = CGPointMake(sv.contentOffset.x, -targetTop);
                 }
             }
             UIEdgeInsets indicator = sv.verticalScrollIndicatorInsets;
@@ -1128,16 +1136,24 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                 UIView *topChannelBar = nil;
                 CGFloat channelBarH = 0;
                 CGFloat channelRawY = 0;
+                CGFloat pageW = CGRectGetWidth(page.bounds);
                 for (UIView *item in page.subviews) {
                     if (item.hidden) continue;
                     CGFloat rawY = item.center.y - CGRectGetHeight(item.bounds) / 2.0;
                     CGFloat h = CGRectGetHeight(item.bounds);
-                    if (![item isKindOfClass:UIScrollView.class] && rawY >= -h - 5 && rawY < 20 && h > 20 && h < 80) {
+                    CGFloat w = CGRectGetWidth(item.bounds);
+                    if (![item isKindOfClass:UIScrollView.class] && w >= pageW * 0.8 && rawY >= -h - 5 && rawY < 20 && h > 20 && h < 80) {
                         topChannelBar = item;
                         channelBarH = h;
                         channelRawY = rawY;
                         break;
                     }
+                }
+                if (topChannelBar) {
+                    objc_setAssociatedObject(page, &kCachedChannelBarHKey, @(channelBarH), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                } else {
+                    NSNumber *cachedH = objc_getAssociatedObject(page, &kCachedChannelBarHKey);
+                    if (cachedH) channelBarH = [cachedH doubleValue];
                 }
                 if (CGRectGetMinY(page.frame) > 1 && fabs(CGRectGetMinY(page.frame) - barBottom) < 20) {
                     CGRect pf = page.frame;
@@ -1145,50 +1161,7 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                     pf.size.height = pageH;
                     page.frame = pf;
                 }
-                if (topChannelBar) {
-                    static char kChannelFoldStateKey;
-                    XHSChannelFoldState *fold = objc_getAssociatedObject(topChannelBar, &kChannelFoldStateKey);
-                    if (!fold) {
-                        fold = [XHSChannelFoldState new];
-                        objc_setAssociatedObject(topChannelBar, &kChannelFoldStateKey, fold, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    }
-                    UIScrollView *feedSV = findActiveFeedScrollView(page);
-                    if (feedSV != fold.trackedScrollView) {
-                        fold.trackedScrollView = feedSV;
-                        fold.hasLastScrolled = NO;
-                    }
-                    if (feedSV) {
-                        [self attachScrollView:feedSV toBar:naviBar];
-                        CGFloat scrolled = feedSV.contentOffset.y + feedSV.adjustedContentInset.top;
-                        if (scrolled <= 2.0) {
-                            fold.foldOffset = 0;
-                        } else if (fold.hasLastScrolled) {
-                            CGFloat delta = scrolled - fold.lastScrolled;
-                            if (delta > 0 && scrolled > 6.0) {
-                                fold.foldOffset = MIN(channelBarH, fold.foldOffset + delta);
-                            } else if (delta < 0) {
-                                fold.foldOffset = MAX(0.0, fold.foldOffset + delta);
-                            }
-                        }
-                        fold.lastScrolled = scrolled;
-                        fold.hasLastScrolled = YES;
-                    }
-                    CGFloat effectiveFold = MIN(channelBarH, MAX(fold.foldOffset, -MIN(0.0, channelRawY)));
-                    CGFloat progress = channelBarH > 0 ? (effectiveFold / channelBarH) : 0;
-                    topChannelBar.alpha = MAX(0.0, 1.0 - progress * 1.25);
-                    topChannelBar.userInteractionEnabled = (progress < 0.8);
-                    topChannelBar.transform = CGAffineTransformMakeTranslation(0, barBottom - channelRawY - effectiveFold);
-                    [XHSNativeHelper clearBackground:topChannelBar];
-                    for (UIView *subView in topChannelBar.subviews) {
-                        if ([subView isKindOfClass:UIButton.class]) {
-                            [XHSNativeHelper clearBackground:subView];
-                        } else if (![subView isKindOfClass:UICollectionView.class] && subView.alpha > 0) {
-                            subView.alpha = 0;
-                        }
-                    }
-                }
                 CGFloat targetTop = barBottom + channelBarH;
-                CGFloat pageW = CGRectGetWidth(page.bounds);
                 adjustFloatingPillsUnderBar(page, root, topChannelBar, targetTop, pageW, naviBar);
                 for (UIView *item in page.subviews) {
                     if (item == topChannelBar) continue;
@@ -1220,6 +1193,51 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                         }
                     }
                     applyHomeTopInset(item, targetTop, safeBottom);
+                }
+                if (topChannelBar) {
+                    static char kChannelFoldStateKey;
+                    XHSChannelFoldState *fold = objc_getAssociatedObject(topChannelBar, &kChannelFoldStateKey);
+                    if (!fold) {
+                        fold = [XHSChannelFoldState new];
+                        objc_setAssociatedObject(topChannelBar, &kChannelFoldStateKey, fold, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    }
+                    UIScrollView *feedSV = findActiveFeedScrollView(page);
+                    if (feedSV != fold.trackedScrollView) {
+                        fold.trackedScrollView = feedSV;
+                        fold.hasLastScrolled = NO;
+                    }
+                    CGFloat scrolled = 0;
+                    BOOL hasFeed = NO;
+                    if (feedSV) {
+                        hasFeed = YES;
+                        [self attachScrollView:feedSV toBar:naviBar];
+                        scrolled = feedSV.contentOffset.y + feedSV.adjustedContentInset.top;
+                        if (scrolled <= 2.0) {
+                            fold.foldOffset = 0;
+                        } else if (fold.hasLastScrolled) {
+                            CGFloat delta = scrolled - fold.lastScrolled;
+                            if (delta > 0 && scrolled > 6.0) {
+                                fold.foldOffset = MIN(channelBarH, fold.foldOffset + delta);
+                            } else if (delta < 0) {
+                                fold.foldOffset = MAX(0.0, fold.foldOffset + delta);
+                            }
+                        }
+                        fold.lastScrolled = scrolled;
+                        fold.hasLastScrolled = YES;
+                    }
+                    CGFloat effectiveFold = (hasFeed && scrolled <= 2.0) ? 0.0 : MIN(channelBarH, MAX(fold.foldOffset, -MIN(0.0, channelRawY)));
+                    CGFloat progress = channelBarH > 0 ? (effectiveFold / channelBarH) : 0;
+                    topChannelBar.alpha = MAX(0.0, 1.0 - progress * 1.25);
+                    topChannelBar.userInteractionEnabled = (progress < 0.8);
+                    topChannelBar.transform = CGAffineTransformMakeTranslation(0, barBottom - channelRawY - effectiveFold);
+                    [XHSNativeHelper clearBackground:topChannelBar];
+                    for (UIView *subView in topChannelBar.subviews) {
+                        if ([subView isKindOfClass:UIButton.class]) {
+                            [XHSNativeHelper clearBackground:subView];
+                        } else if (![subView isKindOfClass:UICollectionView.class] && subView.alpha > 0) {
+                            subView.alpha = 0;
+                        }
+                    }
                 }
                 // 这一页的边距还没落下（加载中、或列表还没排好）就约一次重试接着补；
                 // 落下了就不再约。重试约在顶栏上、30s 内有效，见 scheduleHomeTopInsetRetry。
