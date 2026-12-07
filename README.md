@@ -19,8 +19,8 @@
 [Releases](https://github.com/huami1314/XHSNative/releases) 里有：
 
 - `XHSNative-<版本号>.dylib`：注入 IPA 用。
-- `com.huami.xhsnative_<版本号>_iphoneos-arm64.deb`：无根越狱。
-- `com.huami.xhsnative_<版本号>_iphoneos-arm64e.deb`：roothide。
+- `com.sunny-qwe.xhsnative_<版本号>_iphoneos-arm64.deb`：无根越狱。
+- `com.sunny-qwe.xhsnative_<版本号>_iphoneos-arm64e.deb`：roothide。
 
 ## 编译
 
