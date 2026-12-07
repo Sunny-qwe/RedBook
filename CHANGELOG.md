@@ -1,5 +1,9 @@
 # 更新日志
 
+## 1.8.5 · 2026-12-07
+
+- 修复点击顶部回顶/触发刷新时卡片仍会先卡在顶栏位置（`y ≈ 60pt`）停顿约 1 秒、等刷新结束才归位的问题：同时拦截 `UIScrollView` 的无动画 `setContentOffset:`（宿主与 `XYPullToRefreshView` 在 `[UIView animateWithDuration:]` 块内直接赋值 `contentOffset` 绕过了 `setContentOffset:animated:`），在非手势拖动、非减速、非系统滚动动画步进时直接重定向到真正的顶部（刷新中保留刷新加载区高度）。
+
 ## 1.8.4 · 2026-12-07
 
 - 将 deb 安装包包名修改为 `com.sunny-qwe.xhsnative`。

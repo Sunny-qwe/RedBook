@@ -247,19 +247,43 @@ static void verifyHomeScrollToTopSettle(UIScrollView *list, NSInteger remaining)
     });
 }
 
+static CGFloat redirectedHomeTopOffset(UIScrollView *sv, CGFloat y) {
+    if (![XHSNativeLegacy isManagedHomeFeedList:sv]) return y;
+    UIView *homeBar = XHSNativeConfig.shared.homeBar;
+    if (!homeBar || !homeBar.window || ![sv isDescendantOfView:homeBar.superview]) return y;
+    CGFloat restTop = [XHSNativeLegacy homeFeedRestTopForList:sv];
+    if (isnan(restTop) || y <= restTop + 2.0 || y > 2.0) return y;
+    if ([XHSNativeLegacy isFeedListRefreshing:sv] && sv.adjustedContentInset.top > -restTop + 10.0) {
+        return -sv.adjustedContentInset.top;
+    }
+    return restTop;
+}
+
 %hook UIScrollView
+
+// 宿主或下拉刷新组件常在 [UIView animateWithDuration:] 块内直接写 scrollView.contentOffset = (0, -60 / -44 / 0)，
+// 这不会走 setContentOffset:animated:，导致回顶或触发刷新时卡片先卡在 y≈60pt 重叠在顶栏上，等刷新结束才复位。
+// 这里在非手势拖动、非减速、非系统滚动动画步进时，把旧顶部基准直接重定向到真正的顶部。
+- (void)setContentOffset:(CGPoint)contentOffset {
+    static SEL animatingScrollSel;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ animatingScrollSel = NSSelectorFromString(@"_isAnimatingScroll"); });
+    BOOL animatingScroll = [self respondsToSelector:animatingScrollSel] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(self, animatingScrollSel);
+    if (!self.dragging && !self.tracking && !self.decelerating && !animatingScroll) {
+        contentOffset.y = redirectedHomeTopOffset(self, contentOffset.y);
+    }
+    %orig(contentOffset);
+}
 
 // 宿主在点状态栏、点首页标签或刷新时常按旧顶部基准（0 或 -channelBarH）调用 setContentOffset:animated:，
 // 下沉布局后这会比真正的顶高出约一个 barBottom（~103pt），直接改写到真正的顶部 restTop。
 - (void)setContentOffset:(CGPoint)contentOffset animated:(BOOL)animated {
-    if (animated && !self.dragging && !self.tracking && [XHSNativeLegacy isManagedHomeFeedList:self]) {
-        UIView *homeBar = XHSNativeConfig.shared.homeBar;
-        if (homeBar && homeBar.window && [self isDescendantOfView:homeBar.superview]) {
-            CGFloat restTop = [XHSNativeLegacy homeFeedRestTopForList:self];
-            if (!isnan(restTop) && contentOffset.y > restTop + 2.0 && contentOffset.y <= 2.0) {
-                contentOffset.y = restTop;
-                objc_setAssociatedObject(self, &kPendingScrollToTopKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
+    if (animated && !self.dragging && !self.tracking) {
+        CGFloat redirected = redirectedHomeTopOffset(self, contentOffset.y);
+        if (redirected != contentOffset.y) {
+            contentOffset.y = redirected;
+            objc_setAssociatedObject(self, &kPendingScrollToTopKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
     %orig(contentOffset, animated);
