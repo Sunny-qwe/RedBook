@@ -216,15 +216,20 @@ static char kPreviousPageKey;
 %end
 
 // 点击状态栏或宿主主动回顶时，确保首页列表一步到位滚到真正的顶（包含频道栏高度），
-// 并在回顶动画结束后补检，防止瀑布流动态算高或宿主旧基准（0 / -44）导致停在半路。
+// 并在回顶动画结束瞬间（0ms）以及短间隔兜底补检，防止瀑布流动态算高或宿主旧基准导致先停半路再补跳。
+static char kPendingScrollToTopKey;
+
 static void verifyHomeScrollToTopSettle(UIScrollView *list, NSInteger remaining) {
     if (!list || remaining <= 0) return;
     __weak UIScrollView *weakList = list;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIScrollView *sv = weakList;
         UIView *bar = XHSNativeConfig.shared.homeBar;
         if (!sv || !sv.window || !bar || !bar.window) return;
-        if (sv.dragging || sv.tracking) return;
+        if (sv.dragging || sv.tracking) {
+            objc_setAssociatedObject(sv, &kPendingScrollToTopKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
         if ([XHSNativeLegacy isFeedListRefreshing:sv]) return;
         if (sv.decelerating) {
             verifyHomeScrollToTopSettle(sv, remaining - 1);
@@ -236,6 +241,8 @@ static void verifyHomeScrollToTopSettle(UIScrollView *list, NSInteger remaining)
         if (sv.contentOffset.y > restTop + 2.0 && sv.contentOffset.y < restTop + 220.0) {
             [sv setContentOffset:CGPointMake(sv.contentOffset.x, restTop) animated:YES];
             verifyHomeScrollToTopSettle(sv, remaining - 1);
+        } else {
+            objc_setAssociatedObject(sv, &kPendingScrollToTopKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     });
 }
@@ -251,26 +258,79 @@ static void verifyHomeScrollToTopSettle(UIScrollView *list, NSInteger remaining)
             CGFloat restTop = [XHSNativeLegacy homeFeedRestTopForList:self];
             if (!isnan(restTop) && contentOffset.y > restTop + 2.0 && contentOffset.y <= 2.0) {
                 contentOffset.y = restTop;
+                objc_setAssociatedObject(self, &kPendingScrollToTopKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
         }
     }
     %orig(contentOffset, animated);
 }
 
+- (void)scrollRectToVisible:(CGRect)rect animated:(BOOL)animated {
+    if (CGRectGetMinY(rect) <= 2.0 && !self.dragging && !self.tracking && [XHSNativeLegacy isManagedHomeFeedList:self]) {
+        UIView *homeBar = XHSNativeConfig.shared.homeBar;
+        if (homeBar && homeBar.window && [self isDescendantOfView:homeBar.superview]) {
+            CGFloat restTop = [XHSNativeLegacy homeFeedRestTopForList:self];
+            if (!isnan(restTop)) {
+                objc_setAssociatedObject(self, &kPendingScrollToTopKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [self setContentOffset:CGPointMake(self.contentOffset.x, restTop) animated:animated];
+                return;
+            }
+        }
+    }
+    %orig;
+}
+
+- (void)_scrollViewAnimationEnded:(id)animation finished:(BOOL)finished {
+    %orig;
+    if (!finished || ![objc_getAssociatedObject(self, &kPendingScrollToTopKey) boolValue]) return;
+    objc_setAssociatedObject(self, &kPendingScrollToTopKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIView *homeBar = XHSNativeConfig.shared.homeBar;
+    if (!homeBar || !homeBar.window || !self.window) return;
+    if (self.dragging || self.tracking || [XHSNativeLegacy isFeedListRefreshing:self]) return;
+    [XHSNativeLegacy extendHomeFeedUnderNaviBar:homeBar];
+    CGFloat restTop = [XHSNativeLegacy homeFeedRestTopForList:self];
+    if (!isnan(restTop) && self.contentOffset.y > restTop + 2.0 && self.contentOffset.y < restTop + 220.0) {
+        [self setContentOffset:CGPointMake(self.contentOffset.x, restTop) animated:YES];
+    }
+}
+
 - (BOOL)_scrollToTopIfPossible:(BOOL)possible {
-    BOOL handled = %orig;
     UIView *homeBar = XHSNativeConfig.shared.homeBar;
     if (homeBar && homeBar.window && [self isDescendantOfView:homeBar.superview] &&
         [XHSNativeHelper isSnapList:self underBar:homeBar]) {
         [XHSNativeLegacy extendHomeFeedUnderNaviBar:homeBar];
         CGFloat top = [XHSNativeLegacy homeFeedRestTopForList:self];
         if (!isnan(top) && self.contentOffset.y > top + 1.0) {
+            objc_setAssociatedObject(self, &kPendingScrollToTopKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            %orig;
             [self setContentOffset:CGPointMake(self.contentOffset.x, top) animated:YES];
-            handled = YES;
-            verifyHomeScrollToTopSettle(self, 4);
+            verifyHomeScrollToTopSettle(self, 8);
+            return YES;
         }
     }
-    return handled;
+    return %orig;
+}
+
+%end
+
+// 宿主通过 scrollToItemAtIndexPath:(0, 0) 回顶时会绕过 setContentOffset:animated:，
+// 直接落到 0 或 -channelBarH，这里同步改写到真正的顶部 restTop。
+%hook UICollectionView
+
+- (void)scrollToItemAtIndexPath:(NSIndexPath *)indexPath atScrollPosition:(UICollectionViewScrollPosition)scrollPosition animated:(BOOL)animated {
+    if (indexPath && indexPath.section == 0 && indexPath.item == 0 &&
+        !self.dragging && !self.tracking && [XHSNativeLegacy isManagedHomeFeedList:self]) {
+        UIView *homeBar = XHSNativeConfig.shared.homeBar;
+        if (homeBar && homeBar.window && [self isDescendantOfView:homeBar.superview]) {
+            CGFloat restTop = [XHSNativeLegacy homeFeedRestTopForList:self];
+            if (!isnan(restTop)) {
+                objc_setAssociatedObject(self, &kPendingScrollToTopKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [self setContentOffset:CGPointMake(self.contentOffset.x, restTop) animated:animated];
+                return;
+            }
+        }
+    }
+    %orig;
 }
 
 %end

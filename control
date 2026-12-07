@@ -1,6 +1,6 @@
 Package: com.huami.xhsnative
 Name: XHSNative
-Version: 1.8.2
+Version: 1.8.3
 Architecture: iphoneos-arm
 Description: 小红书液态玻璃插件。iOS 26 及以上用系统的液态玻璃，更早的系统用仿玻璃。
 Homepage: https://github.com/huami1314/XHSNative
