@@ -1011,6 +1011,10 @@ static BOOL syncPullToRefreshInset(UIScrollView *sv, CGFloat targetTop, CGFloat 
 
 static char kCachedChannelBarHKey;
 
++ (BOOL)isManagedHomeFeedList:(UIScrollView *)list {
+    return list && objc_getAssociatedObject(list, &kAppliedHomeTopKey) != nil;
+}
+
 + (CGFloat)channelBarHeightForList:(UIScrollView *)list {
     UIView *root = XHSNativeConfig.shared.homeBar.superview;
     for (UIView *v = list; v && v != root; v = v.superview) {
@@ -1052,9 +1056,21 @@ static void applyHomeTopInset(UIView *view, CGFloat targetTop, CGFloat safeBotto
                     insetChanged = YES;
                 }
             }
-            // 先同步 XYPullToRefreshView.originalTopInset；刷新加载中绝不改写 contentInset，
-            // 避免在 stopAnimating -> resetScrollViewContentInset 收尾瞬间（isAnimating 尚未清零）把 inset.top 写回 targetTop+60 导致永久卡死在 204
+            // 先同步 XYPullToRefreshView.originalTopInset；刷新加载中绝不把已设好的 inset 改回 targetTop+60
+            // 导致永久卡死在 204；但冷启动首次还没落过边距且当前 inset 小于 targetTop 时，先直接补上 targetTop，
+            // 避免冷启动自动刷新期间卡片向上重叠在二级频道栏上出现“影子”。
             if (syncPullToRefreshInset(sv, targetTop, NULL)) {
+                if (!prevApplied && inset.top < targetTop - 0.5) {
+                    inset.top = targetTop;
+                    sv.contentInset = inset;
+                    sv.contentOffset = CGPointMake(sv.contentOffset.x, -targetTop);
+                    UIEdgeInsets indicator = sv.verticalScrollIndicatorInsets;
+                    if (fabs(indicator.top - targetTop) > 0.5) {
+                        indicator.top = targetTop;
+                        sv.verticalScrollIndicatorInsets = indicator;
+                    }
+                    objc_setAssociatedObject(sv, &kAppliedHomeTopKey, @(targetTop), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
                 scheduleHomeTopInsetRetry();
                 return;
             }

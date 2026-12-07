@@ -215,9 +215,47 @@ static char kPreviousPageKey;
 
 %end
 
-// 点击状态栏返回顶部时，确保首页列表一步到位滚到真正的顶（包含频道栏高度），
-// 并在回顶动画结束后补检一次，防止瀑布流动态算高导致停在半路。
+// 点击状态栏或宿主主动回顶时，确保首页列表一步到位滚到真正的顶（包含频道栏高度），
+// 并在回顶动画结束后补检，防止瀑布流动态算高或宿主旧基准（0 / -44）导致停在半路。
+static void verifyHomeScrollToTopSettle(UIScrollView *list, NSInteger remaining) {
+    if (!list || remaining <= 0) return;
+    __weak UIScrollView *weakList = list;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIScrollView *sv = weakList;
+        UIView *bar = XHSNativeConfig.shared.homeBar;
+        if (!sv || !sv.window || !bar || !bar.window) return;
+        if (sv.dragging || sv.tracking) return;
+        if ([XHSNativeLegacy isFeedListRefreshing:sv]) return;
+        if (sv.decelerating) {
+            verifyHomeScrollToTopSettle(sv, remaining - 1);
+            return;
+        }
+        [XHSNativeLegacy extendHomeFeedUnderNaviBar:bar];
+        CGFloat restTop = [XHSNativeLegacy homeFeedRestTopForList:sv];
+        if (isnan(restTop)) return;
+        if (sv.contentOffset.y > restTop + 2.0 && sv.contentOffset.y < restTop + 220.0) {
+            [sv setContentOffset:CGPointMake(sv.contentOffset.x, restTop) animated:YES];
+            verifyHomeScrollToTopSettle(sv, remaining - 1);
+        }
+    });
+}
+
 %hook UIScrollView
+
+// 宿主在点状态栏、点首页标签或刷新时常按旧顶部基准（0 或 -channelBarH）调用 setContentOffset:animated:，
+// 下沉布局后这会比真正的顶高出约一个 barBottom（~103pt），直接改写到真正的顶部 restTop。
+- (void)setContentOffset:(CGPoint)contentOffset animated:(BOOL)animated {
+    if (animated && !self.dragging && !self.tracking && [XHSNativeLegacy isManagedHomeFeedList:self]) {
+        UIView *homeBar = XHSNativeConfig.shared.homeBar;
+        if (homeBar && homeBar.window && [self isDescendantOfView:homeBar.superview]) {
+            CGFloat restTop = [XHSNativeLegacy homeFeedRestTopForList:self];
+            if (!isnan(restTop) && contentOffset.y > restTop + 2.0 && contentOffset.y <= 2.0) {
+                contentOffset.y = restTop;
+            }
+        }
+    }
+    %orig(contentOffset, animated);
+}
 
 - (BOOL)_scrollToTopIfPossible:(BOOL)possible {
     BOOL handled = %orig;
@@ -229,19 +267,7 @@ static char kPreviousPageKey;
         if (!isnan(top) && self.contentOffset.y > top + 1.0) {
             [self setContentOffset:CGPointMake(self.contentOffset.x, top) animated:YES];
             handled = YES;
-            __weak UIScrollView *weakSelf = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                UIScrollView *sv = weakSelf;
-                UIView *bar = XHSNativeConfig.shared.homeBar;
-                if (!sv || !sv.window || !bar || !bar.window) return;
-                if (sv.dragging || sv.tracking || sv.decelerating) return;
-                if ([XHSNativeLegacy isFeedListRefreshing:sv]) return;
-                [XHSNativeLegacy extendHomeFeedUnderNaviBar:bar];
-                CGFloat restTop = [XHSNativeLegacy homeFeedRestTopForList:sv];
-                if (!isnan(restTop) && sv.contentOffset.y > restTop + 2.0 && sv.contentOffset.y < restTop + 200.0) {
-                    [sv setContentOffset:CGPointMake(sv.contentOffset.x, restTop) animated:YES];
-                }
-            });
+            verifyHomeScrollToTopSettle(self, 4);
         }
     }
     return handled;

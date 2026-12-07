@@ -637,7 +637,7 @@ static char kSnapUserTookOverKey;  // 观察窗内用户碰过列表，点按意
             [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:offset settledRounds:(!moved ? settledRounds + 1 : 0) targetOverride:targetOverride];
             return;
         }
-        if (fabs(offset - top) > 100.0 || moved) {
+        if (fabs(offset - top) > 180.0 || moved) {
             snapLog(@"snap: off=%.1f top=%.1f moved=%d, wait", offset, top, moved);
             [XHSNativeHelper snapHomeFeedToTopUntil:deadline lastOffset:offset settledRounds:0 targetOverride:targetOverride];
             return;
@@ -726,7 +726,7 @@ static char kSnapUserTookOverKey;  // 观察窗内用户碰过列表，点按意
             objc_setAssociatedObject(wbar, &kSnapWatchDeadlineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             return;
         }
-        if (fabs(offset - top) > 100.0) {
+        if (fabs(offset - top) > 180.0) {
             // 用户自己滑远了：不是"回顶没到位"，观察窗收手，不把人拉回来。
             snapLog(@"watch: user scrolled away off=%.1f, stop", offset);
             objc_setAssociatedObject(wbar, &kSnapWatchDeadlineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -760,7 +760,7 @@ static char kSnapUserTookOverKey;  // 观察窗内用户碰过列表，点按意
     CGFloat top = [XHSNativeLegacy homeFeedRestTopForList:list];
     if (isnan(top)) return;
     CGFloat offset = list.contentOffset.y;
-    if (fabs(offset - top) <= 3.0 || fabs(offset - top) > 100.0) return;
+    if (fabs(offset - top) <= 3.0 || fabs(offset - top) > 180.0) return;
     snapLog(@"watch: armed late by extend, off=%.1f top=%.1f", offset, top);
     [self watchHomeFeedTopUntil:watchDeadline lastOffset:CGFLOAT_MAX];
 }
