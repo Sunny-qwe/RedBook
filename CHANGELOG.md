@@ -1,5 +1,9 @@
 # 更新日志
 
+## 1.8.4 · 2026-12-07
+
+- 将 deb 安装包包名修改为 `com.sunny-qwe.xhsnative`。
+
 ## 1.8.3 · 2026-12-07
 
 - 修复点击顶部/状态栏返回顶部时先停在卡片重叠位置、等一会儿才补跳到顶部的问题：同步拦截 `UICollectionView` 的 `scrollToItemAtIndexPath:(0,0)` 与 `UIScrollView` 的 `scrollRectToVisible:`，并在回顶动画结束瞬间（`_scrollViewAnimationEnded:finished:`）立即对齐真正的顶部，同时缩短兜底补检间隔至 0.15s。
